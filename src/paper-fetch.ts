@@ -28,7 +28,11 @@ declare const folderIdBrand: unique symbol
 declare const pageIdBrand: unique symbol
 const paperSourceBrand = Symbol("paper-source")
 
-const ID_TEXT = /^[A-Za-z0-9_-]+$/
+// An id is at most ID_MAX characters. A file id from Paper is 26 and a node id
+// is five or six. An id names a cache file, so a longer one is refused before
+// it reaches a path. See decision 035.
+export const ID_MAX = 128
+const ID_TEXT = /^[A-Za-z0-9_-]{1,128}$/
 const PLUGIN_TOOLS = ["list_resources", "get_basic_info", "get_screenshot"] as const
 
 // Paper renders a shot at the artboard's own size. The drawer draws it small,
@@ -63,6 +67,11 @@ export const PAPER_REQUEST_DEADLINE_MS = 8000
 export const IMAGE_DATA_MAX = 1536 * 1024
 export const IMAGE_BYTES_MAX = 1024 * 1024
 export const NOTE_MAX = 1024
+
+// A project, folder, page or artboard name is cached and printed. The longest
+// one in the saved replies is 38 characters. A longer name than this is
+// refused with the reply that carries it. See decision 035.
+export const NAME_MAX = 1024
 
 type PluginTool = (typeof PLUGIN_TOOLS)[number]
 
@@ -232,6 +241,10 @@ class Fail {
   constructor(reason: "paper-down" | "bad-payload" | "bad-image") {
     this.reason = reason
   }
+}
+
+function isName(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= NAME_MAX
 }
 
 const backends = new WeakMap<PaperSource, Backend>()
@@ -667,9 +680,7 @@ function parseToolIndex(raw: unknown): ProjectIndex | Fail {
 }
 
 function parseWireResource(item: unknown): ProjectResource | Fail {
-  if (!isRecord(item) || typeof item.name !== "string" || item.name.length === 0) {
-    return new Fail("bad-payload")
-  }
+  if (!isRecord(item) || !isName(item.name)) return new Fail("bad-payload")
   if (typeof item.id !== "string") return new Fail("bad-payload")
   if (item.type === "folder") {
     if (item.active === true) return new Fail("bad-payload")
@@ -833,7 +844,7 @@ function parseStoredIndex(value: unknown): ProjectIndex | null {
 }
 
 function parseStoredResource(item: unknown): ProjectResource | null {
-  if (!isRecord(item) || typeof item.name !== "string" || item.name.length === 0) return null
+  if (!isRecord(item) || !isName(item.name)) return null
   if (typeof item.id !== "string") return null
   if (item.kind === "folder") {
     const id = parseFolderId(item.id)
@@ -898,8 +909,8 @@ async function readArtboardCatalog(
 function isPageCatalog(value: unknown, fileId: FileId): value is PageCatalog {
   if (!isRecord(value) || value.fileId !== fileId || !Array.isArray(value.pages)) return false
   return value.pages.every((item, index) => {
-    if (!isRecord(item) || typeof item.id !== "string" || typeof item.name !== "string") return false
-    if (item.name.length === 0 || parsePageId(item.id) === null) return false
+    if (!isRecord(item) || typeof item.id !== "string" || !isName(item.name)) return false
+    if (parsePageId(item.id) === null) return false
     return item.order === index
   })
 }
@@ -908,8 +919,8 @@ function isArtboardCatalog(value: unknown, fileId: FileId, pageId: PageId): valu
   if (!isRecord(value) || value.fileId !== fileId || value.pageId !== pageId) return false
   if (!Array.isArray(value.artboards)) return false
   return value.artboards.every((item) => {
-    if (!isRecord(item) || typeof item.id !== "string" || typeof item.name !== "string") return false
-    if (item.name.length === 0 || parseNodeId(item.id) === null) return false
+    if (!isRecord(item) || typeof item.id !== "string" || !isName(item.name)) return false
+    if (parseNodeId(item.id) === null) return false
     return item.width === null || (typeof item.width === "number" && Number.isFinite(item.width) && item.width > 0)
   })
 }
@@ -940,10 +951,9 @@ function parsePageCatalog(fileId: FileId, raw: unknown): PageCatalog | Fail {
   const seen = new Set<string>()
   for (const item of pagesRaw) {
     if (!isRecord(item) || item.type === "divider") continue
-    if (item.type !== "page" || typeof item.id !== "string" || typeof item.name !== "string") {
+    if (item.type !== "page" || typeof item.id !== "string" || !isName(item.name)) {
       return new Fail("bad-payload")
     }
-    if (item.name.length === 0) return new Fail("bad-payload")
     const id = parsePageId(item.id)
     if (id === null || seen.has(id)) return new Fail("bad-payload")
     seen.add(id)
@@ -966,10 +976,9 @@ function parseArtboardCatalog(fileId: FileId, pageId: PageId, raw: unknown): Art
   const items = body.artboards
   if (!Array.isArray(items)) return new Fail("bad-payload")
   for (const item of items) {
-    if (!isRecord(item) || typeof item.id !== "string" || typeof item.name !== "string") {
+    if (!isRecord(item) || typeof item.id !== "string" || !isName(item.name)) {
       return new Fail("bad-payload")
     }
-    if (item.name.length === 0) return new Fail("bad-payload")
     const id = parseNodeId(item.id)
     if (id === null || seen.has(id)) return new Fail("bad-payload")
     seen.add(id)
@@ -1036,7 +1045,7 @@ async function findCachedArtboard(
       continue
     }
     for (const item of parsed.artboards) {
-      if (!isRecord(item) || item.id !== target.nodeId || typeof item.name !== "string") continue
+      if (!isRecord(item) || item.id !== target.nodeId || !isName(item.name)) continue
       return { name: item.name, page: parsed.pageId }
     }
   }

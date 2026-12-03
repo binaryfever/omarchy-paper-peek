@@ -14,8 +14,10 @@ import {
   parseNodeId,
   parsePageId,
   peekStatus,
+  ID_MAX,
   IMAGE_BYTES_MAX,
   IMAGE_DATA_MAX,
+  NAME_MAX,
   NOTE_MAX,
   PAPER_REQUEST_DEADLINE_MS,
   REPLY_BYTE_CAP,
@@ -604,6 +606,7 @@ async function runTests(): Promise<void> {
     await deadlineTests(script, jpeg)
     await cappedReplyTests(script)
     await boundShotTests(script, jpeg)
+    await boundNameTests()
     await memoryTests()
   } finally {
     if (previousLog === undefined) delete process.env.PAPER_PEEK_LOG
@@ -1501,6 +1504,143 @@ async function boundShotTests(script: string, jpeg: Uint8Array): Promise<void> {
   } finally {
     await printedPaper.close()
   }
+}
+
+function namedList(name: string, id: string = FILE): unknown {
+  return {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({ resources: [{ id, name, type: "file", open: true, active: false }] }),
+      },
+    ],
+  }
+}
+
+async function fileMissing(path: string): Promise<boolean> {
+  try {
+    await readFile(path)
+    return false
+  } catch {
+    return true
+  }
+}
+
+async function boundNameTests(): Promise<void> {
+  const target = ids()
+  const overName = "N".repeat(NAME_MAX + 1)
+  const atName = "N".repeat(NAME_MAX)
+  const overId = "A".repeat(ID_MAX + 1)
+  const atId = "A".repeat(ID_MAX)
+  assert(FILE.length <= ID_MAX && NODE.length <= ID_MAX, "the fixture ids sit inside the id bound")
+  assert(parseFileId(atId) !== null && parseFileId(overId) === null, "a file id is bounded")
+  assert(parseNodeId(atId) !== null && parseNodeId(overId) === null, "a node id is bounded")
+  assert(parsePageId(atId) !== null && parsePageId(overId) === null, "a page id is bounded")
+
+  const overDir = await scratchDir("paper-fetch-bound-name-over-")
+  const overProjects = await listProjects(
+    scriptedPaper({ cacheDir: overDir, listResources: () => namedList(overName) }),
+  )
+  assert(
+    overProjects.kind === "unavailable" && overProjects.reason === "bad-payload",
+    "an over-long project name is bad-payload",
+  )
+  assert(await fileMissing(join(overDir, "projects.json")), "an over-long project name writes no list")
+
+  const overIdDir = await scratchDir("paper-fetch-bound-id-over-")
+  const overIdProjects = await listProjects(
+    scriptedPaper({ cacheDir: overIdDir, listResources: () => namedList("Audiol", overId) }),
+  )
+  assert(
+    overIdProjects.kind === "unavailable" && overIdProjects.reason === "bad-payload",
+    "an over-long project id is bad-payload",
+  )
+  assert(await fileMissing(join(overIdDir, "projects.json")), "an over-long project id writes no list")
+
+  const atDir = await scratchDir("paper-fetch-bound-name-at-")
+  const atSource = scriptedPaper({ cacheDir: atDir, listResources: () => namedList(atName, atId) })
+  const atProjects = await listProjects(atSource)
+  assert(
+    atProjects.kind === "fresh" && atProjects.index.resources[0]?.name === atName && atProjects.index.resources[0]?.id === atId,
+    "a name and an id at the bound still load",
+  )
+  const atStored = await readProjects(atSource)
+  assert(atStored.kind === "cached", "a stored name at the bound is read back")
+
+  // A list that was good, then a reply with an over-long name: the good list stays.
+  const keepDir = await scratchDir("paper-fetch-bound-name-keep-")
+  let longNow = false
+  const keepSource = scriptedPaper({
+    cacheDir: keepDir,
+    listResources: () => (longNow ? namedList(overName) : namedList("Audiol")),
+  })
+  const first = await listProjects(keepSource)
+  assert(first.kind === "fresh", "the first list loads")
+  const before = await readFile(join(keepDir, "projects.json"))
+  longNow = true
+  const second = await listProjects(keepSource)
+  assert(second.kind === "cached", "an over-long name falls back to the stored list")
+  const after = await readFile(join(keepDir, "projects.json"))
+  assert(Buffer.from(before).equals(Buffer.from(after)), "an over-long name leaves the stored list in place")
+
+  // A stored list that carries an over-long name is treated as missing.
+  const staleDir = await scratchDir("paper-fetch-bound-name-stored-")
+  await writeFile(
+    join(staleDir, "projects.json"),
+    JSON.stringify({ truncated: false, resources: [{ kind: "closed-file", id: FILE, name: overName, folder: null }] }),
+  )
+  const stale = await readProjects(
+    scriptedPaper({
+      cacheDir: staleDir,
+      listResources: () => {
+        throw new Error("connection refused")
+      },
+    }),
+  )
+  assert(stale.kind === "unavailable", "a stored over-long name is not served")
+
+  const pageDir = await scratchDir("paper-fetch-bound-page-")
+  let pageName = overName
+  let boardName = overName
+  const catalog = scriptedPaper({
+    cacheDir: pageDir,
+    listResources: () => listPayload(true),
+    basicInfo: (asked) =>
+      asked.pageId === undefined
+        ? basicPayload({ pages: [{ type: "page", id: "p-1-0", name: pageName }] })
+        : basicPayload({ pageId: asked.pageId, artboards: [{ id: NODE, name: boardName, width: 400, height: 300 }] }),
+  })
+  const pageId = parsePageId("p-1-0")
+  assert(pageId !== null, "the fixture page id parses")
+  const overPages = await listPages(catalog, target.fileId, false)
+  assert(overPages.kind === "unavailable" && overPages.reason === "bad-payload", "an over-long page name is bad-payload")
+  assert(await fileMissing(join(pageDir, "pages", `${FILE}.json`)), "an over-long page name writes no catalog")
+  const overBoards = await listArtboards(catalog, target.fileId, pageId, false)
+  assert(
+    overBoards.kind === "unavailable" && overBoards.reason === "bad-payload",
+    "an over-long artboard name is bad-payload",
+  )
+  assert(
+    await fileMissing(join(pageDir, "artboards", FILE, "p-1-0.json")),
+    "an over-long artboard name writes no catalog",
+  )
+  pageName = atName
+  boardName = atName
+  const atPages = await listPages(catalog, target.fileId, false)
+  assert(atPages.kind === "fresh" && atPages.catalog.pages[0]?.name === atName, "a page name at the bound still loads")
+  const atBoards = await listArtboards(catalog, target.fileId, pageId, false)
+  assert(
+    atBoards.kind === "fresh" && atBoards.catalog.artboards[0]?.name === atName,
+    "an artboard name at the bound still loads",
+  )
+
+  // A stored catalog with an over-long name is skipped, and Paper is asked again.
+  await writeFile(
+    join(pageDir, "pages", `${FILE}.json`),
+    JSON.stringify({ fileId: FILE, pages: [{ id: "p-1-0", name: overName, order: 0 }] }),
+  )
+  const reread = await listPages(catalog, target.fileId, false)
+  assert(reread.kind === "fresh", "a stored over-long page name is not served")
 }
 
 async function qmlFiles(root: string): Promise<string[]> {
