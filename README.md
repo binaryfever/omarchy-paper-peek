@@ -2,7 +2,7 @@
 
 [Paper](https://paper.design) is a design tool. Paper Peek shows an artboard from those Paper projects beside your code.
 
-<img src="preview.png" alt="The drawer open on an artboard" width="320">
+<img src="preview.png" alt="The drawer open on an artboard" width="720">
 
 ## Requirements
 
