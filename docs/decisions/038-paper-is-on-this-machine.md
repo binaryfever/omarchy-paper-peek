@@ -14,7 +14,15 @@ The review of `d475ac6` noted that the plugin needs the separate Paper Desktop a
 
 ## The settings watcher backs off
 
-`Drawer.qml` runs `inotifywait` on the settings directory and started it again two seconds after any exit, for ever. Omarchy depends on `inotify-tools` and the helper creates the directory, so it took a deleted directory to see it, but then the shell spawned a process every two seconds until it was restarted. Each retry now waits twice as long as the one before, up to five minutes, and a line from the watcher puts the wait back to two seconds.
+`Drawer.qml` runs `inotifywait` on the settings directory and started it again two seconds after any exit, for ever. Omarchy depends on `inotify-tools` and the helper creates the directory, so it took a deleted directory to see it, but then the shell spawned a process every two seconds until it was restarted. Each retry now waits twice as long as the one before, up to five minutes.
+
+## The watcher follows the directory
+
+Testing the back-off found that there was nothing to back off from. `inotifywait -m` does not exit when the directory it watches is removed or renamed. It keeps running and hears nothing, and a directory made again under the same name is a different one, so a settings file written there changed nothing until the shell was restarted.
+
+The watcher now also asks for `delete_self` and `move_self`, and the line for either one stops it. The retry no longer starts the watcher itself. It reloads the settings: the helper makes the directory again, the reload picks up whatever changed while nothing was watching, and the watcher starts when the helper is done. A watcher that ran for ten seconds before it ended puts the wait back to two seconds.
+
+Measured in the live shell, with the directory empty. After `rmdir` the directory was back and a new watcher was running within four seconds. After a rename, the same. With the directory made unreadable and the watcher ended, new watchers were tried 2, 6, 14 and 30 seconds later, and one was running again within a minute of the directory being readable.
 
 ## The watcher ends with the shell
 

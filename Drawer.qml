@@ -1142,33 +1142,55 @@ Item {
 
   Process {
     id: settingsWatch
+    property real startedAt: 0
     running: false
+    onStarted: startedAt = Date.now()
     // inotifywait has no reason to exit on its own, so a shell that crashed
     // left its watcher running for good. setpriv asks the kernel to end the
     // watcher when the shell that started it dies. See decision 038.
-    command: ["setpriv", "--pdeathsig", "TERM", "inotifywait", "-m", "-q", "-e", "close_write,create,delete,move", "--format", "%f", root.settingsDir]
+    // delete_self and move_self are there because inotifywait does not exit
+    // when the directory it watches is removed or renamed. It stays running
+    // and hears nothing, and a directory made again under the same name is a
+    // different one. The line for either event stops this watcher, and the
+    // retry below starts a new one on whatever is at that path now.
+    command: ["setpriv", "--pdeathsig", "TERM", "inotifywait", "-m", "-q", "-e", "close_write,create,delete,move,delete_self,move_self", "--format", "%e|%f", root.settingsDir]
     stdout: SplitParser {
       onRead: function(line) {
-        // A line means the watcher is alive, so the next exit is a first one.
-        settingsWatchRetry.interval = settingsWatchRetry.first
-        if (String(line).trim() === "settings.json") root.reloadSettings()
+        var text = String(line)
+        var cut = text.indexOf("|")
+        if (cut < 0) return
+        var events = text.slice(0, cut)
+        if (events.indexOf("DELETE_SELF") >= 0 || events.indexOf("MOVE_SELF") >= 0) {
+          settingsWatch.running = false
+          return
+        }
+        if (text.slice(cut + 1).trim() === "settings.json") root.reloadSettings()
       }
     }
-    onExited: settingsWatchRetry.start()
+    onExited: {
+      // A watcher that ran for a while was working, so this exit is a first
+      // one. One that ended straight away is the same failure as last time.
+      if (Date.now() - startedAt >= settingsWatchRetry.settled)
+        settingsWatchRetry.interval = settingsWatchRetry.first
+      settingsWatchRetry.start()
+    }
   }
 
-  // A watcher that keeps exiting, because the settings directory is gone or
-  // inotifywait is, used to be started again every two seconds for as long as
-  // the shell ran. Each try now waits twice as long as the last, up to five
-  // minutes. See decision 038.
+  // A watcher that keeps exiting used to be started again every two seconds
+  // for as long as the shell ran. Each try now waits twice as long as the
+  // last, up to five minutes. The retry reloads the settings rather than
+  // starting the watcher itself: the helper makes the directory again if it
+  // is gone, the reload picks up whatever changed while nothing was watching,
+  // and settingsFetch starts the watcher when it is done. See decision 038.
   Timer {
     id: settingsWatchRetry
     readonly property int first: 2000
     readonly property int longest: 300000
+    readonly property int settled: 10000
     interval: first
     onTriggered: {
       interval = Math.min(interval * 2, longest)
-      if (!settingsWatch.running) settingsWatch.running = true
+      if (!settingsWatch.running) root.reloadSettings()
     }
   }
 
