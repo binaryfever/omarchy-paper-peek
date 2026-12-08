@@ -69,7 +69,7 @@ Change Paper Peek in `~/.config/paper-peek/settings.json`. With no file, Paper P
 | `drawerWidth` | `480` | Drawer width in pixels, from 240 to 1200 |
 | `refreshIntervalMs` | `2000` | Milliseconds between Paper checks while the drawer is open, from 500 to 60000. A closed drawer checks at a fifteenth of that rate. Opening the drawer checks at once |
 | `defaultMode` | `drawer` | `drawer` or `dock` on the next open |
-| `paperAddress` | `127.0.0.1:29979` | Paper's host and port. Requests go to that host and port on the path `/mcp` |
+| `paperAddress` | `127.0.0.1:29979` | Paper's host and port. The host is `127.0.0.1`, `localhost` or `[::1]`, because Paper Desktop runs on this machine. Requests go to that host and port on the path `/mcp` |
 | `cacheBudgetMb` | `200` | Cap on cached screenshots, in megabytes, from 0 to 1048576. 0 keeps the current artboard and the five recents |
 
 ```json

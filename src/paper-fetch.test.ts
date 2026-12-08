@@ -17,10 +17,15 @@ import {
   ID_MAX,
   IMAGE_BYTES_MAX,
   IMAGE_DATA_MAX,
+  LIST_MAX,
+  LOG_BYTES_MAX,
+  MEASURE_MAX,
   NAME_MAX,
   NOTE_MAX,
   PAPER_REQUEST_DEADLINE_MS,
   REPLY_BYTE_CAP,
+  SHOT_EDGE_MAX,
+  SHOT_PIXELS_MAX,
   readArtboard,
   readProjects,
   reportStatus,
@@ -1340,6 +1345,163 @@ async function sidecarMissing(cacheDir: string): Promise<boolean> {
   }
 }
 
+async function frameShot(prefix: string, width: number, height: number) {
+  const cacheDir = await scratchDir(prefix)
+  const source = scriptedPaper({
+    cacheDir,
+    listResources: () => listPayload(true),
+    screenshot: () => shotPayload(makeMinimalJpeg(width, height), null),
+  })
+  return { cacheDir, source, shot: await fetchArtboard(source, ids()) }
+}
+
+async function boundFrameTests(): Promise<void> {
+  assert(2000 <= SHOT_EDGE_MAX, "Paper's 2000 pixel long edge sits inside the edge bound")
+  assert(2000 * 2000 <= SHOT_PIXELS_MAX, "the most pixels Paper sends sit inside the pixel bound")
+  assert(makeMinimalJpeg(65535, 65535).byteLength <= IMAGE_BYTES_MAX, "a 65535 square frame fits the byte bound")
+
+  const bomb = await frameShot("paper-fetch-frame-bomb-", 65535, 65535)
+  assert(
+    bomb.shot.kind === "unavailable" && bomb.shot.reason === "bad-image",
+    "a 65535 square frame is bad-image",
+  )
+  assert(await jpegMissing(bomb.cacheDir), "a 65535 square frame writes no JPEG")
+  assert(await sidecarMissing(bomb.cacheDir), "a 65535 square frame writes no sidecar")
+
+  const wide = await frameShot("paper-fetch-frame-wide-", SHOT_EDGE_MAX + 1, 1)
+  assert(wide.shot.kind === "unavailable" && wide.shot.reason === "bad-image", "a frame one pixel too wide is bad-image")
+  assert(await jpegMissing(wide.cacheDir), "a frame one pixel too wide writes no JPEG")
+
+  const tall = await frameShot("paper-fetch-frame-tall-", 1, SHOT_EDGE_MAX + 1)
+  assert(tall.shot.kind === "unavailable" && tall.shot.reason === "bad-image", "a frame one pixel too tall is bad-image")
+  assert(await jpegMissing(tall.cacheDir), "a frame one pixel too tall writes no JPEG")
+
+  const edgeW = SHOT_EDGE_MAX
+  const edgeH = SHOT_PIXELS_MAX / SHOT_EDGE_MAX
+  assert(Number.isInteger(edgeH) && edgeH < SHOT_EDGE_MAX, "both edges can fit while the pixels do not")
+  const dense = await frameShot("paper-fetch-frame-dense-", edgeW, edgeH + 1)
+  assert(
+    dense.shot.kind === "unavailable" && dense.shot.reason === "bad-image",
+    "a frame inside both edges and over the pixel bound is bad-image",
+  )
+  assert(await jpegMissing(dense.cacheDir), "a frame over the pixel bound writes no JPEG")
+
+  const at = await frameShot("paper-fetch-frame-at-", edgeW, edgeH)
+  assert(
+    at.shot.kind === "fresh" && at.shot.image.width === edgeW && at.shot.image.height === edgeH,
+    "a frame at both bounds still stores",
+  )
+
+  const capped = await frameShot("paper-fetch-frame-capped-", 2000, 1763)
+  assert(capped.shot.kind === "fresh", "the 2000 by 1763 shot Paper sends still stores")
+
+  // A file that reached the cache some other way, before the bound existed.
+  const planted = await frameShot("paper-fetch-frame-planted-", 8, 6)
+  assert(planted.shot.kind === "fresh", "a small shot stores before it is replaced on disk")
+  await writeFile(planted.shot.image.imagePath, makeMinimalJpeg(65535, 65535))
+  const reread = await readArtboard(planted.source, ids())
+  assert(reread.kind === "unavailable", "an oversized frame already in the cache is not offered")
+}
+
+function boards(count: number, width: number | null): unknown[] {
+  const list: unknown[] = []
+  for (let i = 0; i < count; i++) list.push({ id: `A${i}-0`, name: `Board ${i}`, width, height: null })
+  return list
+}
+
+async function boundCountTests(jpeg: Uint8Array): Promise<void> {
+  const target = ids()
+  const pageId = parsePageId("p-3-0")
+  assert(pageId !== null, "page id parses")
+
+  // Every artboard arrives without a width. Only the first few are measured.
+  let shots = 0
+  const unmeasured = MEASURE_MAX + 5
+  const measuring = scriptedPaper({
+    cacheDir: await scratchDir("paper-fetch-count-measure-"),
+    listResources: () => listPayload(true),
+    basicInfo: (asked) => basicPayload({ pageId: asked.pageId, artboards: boards(unmeasured, null) }),
+    screenshot: () => {
+      shots += 1
+      return shotPayload(jpeg, null)
+    },
+  })
+  const listed = await listArtboards(measuring, target.fileId, pageId, false)
+  assert(listed.kind === "fresh" && listed.catalog.artboards.length === unmeasured, "every artboard is still listed")
+  assert(shots === MEASURE_MAX, "measuring stops at the bound")
+  assert(
+    listed.catalog.artboards[MEASURE_MAX - 1]?.width === 8 && listed.catalog.artboards[MEASURE_MAX]?.width === null,
+    "artboards past the bound keep a null width",
+  )
+  const again = await listArtboards(measuring, target.fileId, pageId, false)
+  assert(again.kind === "cached" && shots === MEASURE_MAX, "the capped catalog is served from the cache")
+
+  const atList = scriptedPaper({
+    cacheDir: await scratchDir("paper-fetch-count-at-"),
+    listResources: () => listPayload(true),
+    basicInfo: (asked) => basicPayload({ pageId: asked.pageId, artboards: boards(LIST_MAX, 100) }),
+  })
+  const atListed = await listArtboards(atList, target.fileId, pageId, false)
+  assert(atListed.kind === "fresh" && atListed.catalog.artboards.length === LIST_MAX, "a list at the bound stores")
+
+  const overDir = await scratchDir("paper-fetch-count-over-")
+  const overList = scriptedPaper({
+    cacheDir: overDir,
+    listResources: () => listPayload(true),
+    basicInfo: (asked) =>
+      asked.pageId === undefined
+        ? basicPayload({ pages: boards(LIST_MAX + 1, null).map((item) => ({ ...(item as object), type: "page" })) })
+        : basicPayload({ pageId: asked.pageId, artboards: boards(LIST_MAX + 1, 100) }),
+  })
+  const overListed = await listArtboards(overList, target.fileId, pageId, false)
+  assert(
+    overListed.kind === "unavailable" && overListed.reason === "bad-payload",
+    "an artboard list one over the bound is bad-payload",
+  )
+  const overPages = await listPages(overList, target.fileId, false)
+  assert(
+    overPages.kind === "unavailable" && overPages.reason === "bad-payload",
+    "a page list one over the bound is bad-payload",
+  )
+  assert(!(await readdir(overDir)).includes("artboards"), "a list over the bound writes no catalog")
+
+  const resources: unknown[] = []
+  for (let i = 0; i <= LIST_MAX; i++) resources.push({ id: `F${i}`, name: `File ${i}`, type: "file" })
+  const overProjects = await listProjects(
+    scriptedPaper({
+      cacheDir: await scratchDir("paper-fetch-count-projects-"),
+      listResources: () => ({ content: [{ type: "text", text: JSON.stringify({ resources, truncated: false }) }] }),
+    }),
+  )
+  assert(
+    overProjects.kind === "unavailable" && overProjects.reason === "bad-payload",
+    "a project list one over the bound is bad-payload",
+  )
+
+  // The log keeps its newest half once it passes the bound.
+  const logDir = await scratchDir("paper-fetch-count-log-")
+  const logPath = join(logDir, "refresh.log")
+  const previousLog = process.env.PAPER_PEEK_LOG
+  process.env.PAPER_PEEK_LOG = logPath
+  try {
+    const old = `check ${FILE} ${NODE} unchanged\n`
+    await writeFile(logPath, old.repeat(Math.ceil(LOG_BYTES_MAX / old.length) + 1))
+    const code = await run(
+      ["watch", FILE, NODE],
+      scriptedPaper({ cacheDir: logDir, listResources: () => listPayload(true) }),
+    )
+    assert(code === 0, "watch still exits 0 when the log is trimmed")
+    const text = await readFile(logPath, "utf8")
+    assert(text.length <= LOG_BYTES_MAX / 2, "a log past the bound is cut to its newer half")
+    assert(text.length > LOG_BYTES_MAX / 4, "the newer half is kept, not dropped")
+    assert(text.startsWith("check "), "the trimmed log starts on a whole line")
+    assert(/\ncheck \S+ \S+ \w+\n$/.test(text), "the newest line is the last one")
+  } finally {
+    if (previousLog === undefined) delete process.env.PAPER_PEEK_LOG
+    else process.env.PAPER_PEEK_LOG = previousLog
+  }
+}
+
 async function boundShotTests(script: string, jpeg: Uint8Array): Promise<void> {
   assert(NOTE.length === 58, "the fixture note is the resize sentence Paper sends")
   assert(NOTE.length <= NOTE_MAX, "the fixture note sits inside the note bound")
@@ -1459,6 +1621,9 @@ async function boundShotTests(script: string, jpeg: Uint8Array): Promise<void> {
   )
   assert(atBytesShot.kind === "fresh", "decoded image bytes at the bound still store")
   assert(atBytesShot.image.byteLength === IMAGE_BYTES_MAX, "the stored shot keeps the bounded byte length")
+
+  await boundFrameTests()
+  await boundCountTests(jpeg)
 
   const overNote = "N".repeat(NOTE_MAX + 1)
   const overNoteDir = await scratchDir("paper-fetch-bound-note-over-")

@@ -60,7 +60,7 @@ async function runTests(): Promise<void> {
         defaultMode: "dock",
         toggleHotkey: "shift + super + p",
         browserHotkey: "",
-        paperAddress: "10.0.0.8:29980",
+        paperAddress: "localhost:29980",
         extra: true,
         drawerSideTypo: "left",
       }),
@@ -71,7 +71,16 @@ async function runTests(): Promise<void> {
     assert(mixed.settings.defaultMode === "dock", "dock is a mode")
     assert(mixed.settings.toggleHotkey === "SUPER + SHIFT + P", "a chord is normalized")
     assert(mixed.settings.browserHotkey === "", "an empty browser hotkey stays empty")
-    assert(mixed.paperUrl === "http://10.0.0.8:29980/mcp", "the address becomes the Paper url")
+    assert(mixed.paperUrl === "http://localhost:29980/mcp", "the address becomes the Paper url")
+    for (const local of ["127.0.0.1:29980", "LOCALHOST:1", "[::1]:65535"]) {
+      const kept = parseSettings(JSON.stringify({ paperAddress: local }))
+      assert(kept.settings.paperAddress === local && kept.warnings.length === 0, `${local} is this machine`)
+    }
+    for (const remote of ["10.0.0.8:29980", "example.com:80", "127.0.0.1.example.com:29979", "127.0.0.2:29979", "[fe80::1]:29979", "0.0.0.0:29979"]) {
+      const refused = parseSettings(JSON.stringify({ paperAddress: remote }))
+      assert(refused.settings.paperAddress === DEFAULT_SETTINGS.paperAddress, `${remote} falls back to the default`)
+      assert(refused.warnings.some((warning) => warning.includes("paperAddress")), `${remote} logs a warning`)
+    }
     assert(
       mixed.warnings.some((warning) => warning.includes("unknown setting")),
       "an unknown key logs a warning",
@@ -116,9 +125,9 @@ async function runTests(): Promise<void> {
     }
 
     const file = join(absentDir, "settings.json")
-    await writeFile(file, JSON.stringify({ paperAddress: "10.1.1.1:9" }))
+    await writeFile(file, JSON.stringify({ paperAddress: "[::1]:9" }))
     process.env.PAPER_PEEK_SETTINGS = file
-    assert(configuredPaperUrl() === "http://10.1.1.1:9/mcp", "the settings file sets the Paper url")
+    assert(configuredPaperUrl() === "http://[::1]:9/mcp", "the settings file sets the Paper url")
     process.env.PAPER_MCP_URL = "http://127.0.0.1:9/mcp"
     assert(configuredPaperUrl() === "http://127.0.0.1:9/mcp", "PAPER_MCP_URL overrides the settings file")
     assert(configuredPaperUrl("http://example.test/mcp") === "http://example.test/mcp", "an explicit url wins")

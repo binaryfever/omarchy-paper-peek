@@ -7,6 +7,13 @@ var ACTION_ICON = {
   zoom: "\u{F0293}",
 }
 
+// The longest edge the big view will decode. It is the helper's SHOT_EDGE_MAX,
+// and drawer-layout.test.ts fails if the two drift. The helper refuses a
+// larger frame before it is stored. This is for a file that reached the cache
+// some other way: the big view decodes it down to fit this square instead of
+// at the size its header claims. See decision 036.
+var SHOT_EDGE_MAX = 4096
+
 function chrome(tokens) {
   var rowHeight = tokens.popupRowHeight
   var rule = tokens.hairline < 1 ? 1 : tokens.hairline
