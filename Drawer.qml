@@ -1143,19 +1143,33 @@ Item {
   Process {
     id: settingsWatch
     running: false
-    command: ["inotifywait", "-m", "-q", "-e", "close_write,create,delete,move", "--format", "%f", root.settingsDir]
+    // inotifywait has no reason to exit on its own, so a shell that crashed
+    // left its watcher running for good. setpriv asks the kernel to end the
+    // watcher when the shell that started it dies. See decision 038.
+    command: ["setpriv", "--pdeathsig", "TERM", "inotifywait", "-m", "-q", "-e", "close_write,create,delete,move", "--format", "%f", root.settingsDir]
     stdout: SplitParser {
       onRead: function(line) {
+        // A line means the watcher is alive, so the next exit is a first one.
+        settingsWatchRetry.interval = settingsWatchRetry.first
         if (String(line).trim() === "settings.json") root.reloadSettings()
       }
     }
     onExited: settingsWatchRetry.start()
   }
 
+  // A watcher that keeps exiting, because the settings directory is gone or
+  // inotifywait is, used to be started again every two seconds for as long as
+  // the shell ran. Each try now waits twice as long as the last, up to five
+  // minutes. See decision 038.
   Timer {
     id: settingsWatchRetry
-    interval: 2000
-    onTriggered: if (!settingsWatch.running) settingsWatch.running = true
+    readonly property int first: 2000
+    readonly property int longest: 300000
+    interval: first
+    onTriggered: {
+      interval = Math.min(interval * 2, longest)
+      if (!settingsWatch.running) settingsWatch.running = true
+    }
   }
 
   Component.onCompleted: root.reloadSettings()
@@ -1413,10 +1427,16 @@ Item {
         height: root.zoomRect.height
         asynchronous: true
         cache: false
-        // No sourceSize here. The drawer decodes the JPEG at the width it draws
-        // it, which is the whole point of the small view. This one takes every
-        // pixel Paper sent.
-        fillMode: Image.PreserveAspectFit
+        // The drawer decodes the JPEG at the width it draws it, which is the
+        // whole point of the small view. This one takes every pixel Paper
+        // sent, up to the bound the helper stores under. A frame inside that
+        // square decodes at its own size. A larger one is decoded down to fit.
+        // Stretch is what makes sourceSize a ceiling: under PreserveAspectFit
+        // Qt scales a small image up to cover it. zoomRect already has the
+        // image's own shape, so nothing is distorted.
+        sourceSize.width: Layout.SHOT_EDGE_MAX
+        sourceSize.height: Layout.SHOT_EDGE_MAX
+        fillMode: Image.Stretch
         source: root.zoomed ? root.shotSource : ""
         onStatusChanged: {
           if (status !== Image.Ready) return

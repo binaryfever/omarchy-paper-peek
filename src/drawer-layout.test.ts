@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import vm from "node:vm"
+import { SHOT_EDGE_MAX } from "./paper-fetch.ts"
 
 function assert(condition: boolean, message: string): asserts condition {
   if (!condition) {
@@ -86,6 +87,11 @@ type LayoutApi = {
 }
 
 const Layout = context as unknown as LayoutApi
+
+assert(
+  (context as { SHOT_EDGE_MAX?: unknown }).SHOT_EDGE_MAX === SHOT_EDGE_MAX,
+  "the big view decodes to the same edge the helper stores under",
+)
 
 const defaultTokens = {
   rowPaddingX: 12,

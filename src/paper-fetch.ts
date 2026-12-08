@@ -14,7 +14,7 @@ import {
   type ListedFile,
   type PeekMemory,
 } from "./peek-memory.ts"
-import { appendFile, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises"
+import { appendFile, mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -68,10 +68,38 @@ export const IMAGE_DATA_MAX = 1536 * 1024
 export const IMAGE_BYTES_MAX = 1024 * 1024
 export const NOTE_MAX = 1024
 
+// The byte bounds above say nothing about the picture inside. A JPEG frame
+// header can declare 65535 by 65535 in a file of a few hundred bytes, and the
+// big view decodes every pixel it is given inside the shell. Paper caps a shot
+// at 2000 pixels on the long edge, so the most it sends is 4000000 pixels. A
+// frame past either number here is refused before it is stored, and a cached
+// one is not offered. 8388608 pixels is 32 MB once decoded at four bytes each.
+// See decision 036.
+export const SHOT_EDGE_MAX = 4096
+export const SHOT_PIXELS_MAX = 8 * 1024 * 1024
+
 // A project, folder, page or artboard name is cached and printed. The longest
 // one in the saved replies is 38 characters. A longer name than this is
 // refused with the reply that carries it. See decision 035.
 export const NAME_MAX = 1024
+
+// The body cap already limits a list to what fits in 2 MB, which is tens of
+// thousands of short rows. This is the count itself: a list of projects, pages
+// or artboards longer than this is refused with the reply that carries it.
+// See decision 037.
+export const LIST_MAX = 4096
+
+// An artboard Paper sent no width for costs one screenshot to measure. A reply
+// decides how many of those there are, so the measuring stops after this many
+// calls, or once this much time has gone, whichever is first. The artboards
+// left over keep a null width, which the catalog already allows and the
+// drawer does not read. See decision 037.
+export const MEASURE_MAX = 16
+export const MEASURE_BUDGET_MS = PAPER_REQUEST_DEADLINE_MS
+
+// refresh.log gets a line for every check while the drawer is open. Past this
+// size the older half is dropped. See decision 037.
+export const LOG_BYTES_MAX = 256 * 1024
 
 type PluginTool = (typeof PLUGIN_TOOLS)[number]
 
@@ -420,7 +448,7 @@ export async function readArtboard(
     return { kind: "unavailable" }
   }
   const size = jpegSize(bytes)
-  if (size === null) return { kind: "unavailable" }
+  if (size === null || !frameFits(size)) return { kind: "unavailable" }
   return {
     kind: "cached",
     image: {
@@ -595,7 +623,7 @@ async function rpc(
   const signal = AbortSignal.timeout(PAPER_REQUEST_DEADLINE_MS)
   let response: Response
   try {
-    response = await fetch(backend.endpoint, { method: "POST", headers, body, signal })
+    response = await fetch(backend.endpoint, { method: "POST", headers, body, signal, redirect: "error" })
     const sessionId = response.headers.get("mcp-session-id")
     if (sessionId !== null && sessionId.length > 0) backend.sessionId = sessionId
     const text = await readCappedBody(response, REPLY_BYTE_CAP)
@@ -743,8 +771,13 @@ function jpegFromToolResult(raw: unknown): Frame | Fail {
   const bytes = Uint8Array.from(Buffer.from(imageData, "base64"))
   if (bytes.byteLength > IMAGE_BYTES_MAX) return new Fail("bad-image")
   const size = jpegSize(bytes)
-  if (size === null) return new Fail("bad-image")
+  if (size === null || !frameFits(size)) return new Fail("bad-image")
   return { bytes, width: size.width, height: size.height, note }
+}
+
+function frameFits(size: { readonly width: number; readonly height: number }): boolean {
+  if (size.width > SHOT_EDGE_MAX || size.height > SHOT_EDGE_MAX) return false
+  return size.width * size.height <= SHOT_PIXELS_MAX
 }
 
 function jpegSize(bytes: Uint8Array): { readonly width: number; readonly height: number } | null {
@@ -819,6 +852,7 @@ function wirePage(
   if (pages.length !== 1) return null
   const page = pages[0]
   if (page === undefined || !Array.isArray(page.resources)) return null
+  if (page.resources.length > LIST_MAX) return null
   const items: Record<string, unknown>[] = []
   for (const item of page.resources) {
     if (!isRecord(item)) return null
@@ -946,7 +980,7 @@ function parsePageCatalog(fileId: FileId, raw: unknown): PageCatalog | Fail {
   for (const block of blocks) {
     if (isRecord(block) && Array.isArray(block.pages)) pagesRaw = block.pages
   }
-  if (pagesRaw === null) return new Fail("bad-payload")
+  if (pagesRaw === null || pagesRaw.length > LIST_MAX) return new Fail("bad-payload")
   const pages: CachedPage[] = []
   const seen = new Set<string>()
   for (const item of pagesRaw) {
@@ -974,7 +1008,7 @@ function parseArtboardCatalog(fileId: FileId, pageId: PageId, raw: unknown): Art
   const artboards: CachedArtboard[] = []
   const seen = new Set<string>()
   const items = body.artboards
-  if (!Array.isArray(items)) return new Fail("bad-payload")
+  if (!Array.isArray(items) || items.length > LIST_MAX) return new Fail("bad-payload")
   for (const item of items) {
     if (!isRecord(item) || typeof item.id !== "string" || !isName(item.name)) {
       return new Fail("bad-payload")
@@ -999,11 +1033,18 @@ async function fillMissingWidths(
   catalog: ArtboardCatalog,
 ): Promise<ArtboardCatalog | Fail> {
   const artboards: CachedArtboard[] = []
+  const started = Date.now()
+  let measured = 0
   for (const artboard of catalog.artboards) {
     if (artboard.width !== null) {
       artboards.push(artboard)
       continue
     }
+    if (measured >= MEASURE_MAX || Date.now() - started >= MEASURE_BUDGET_MS) {
+      artboards.push(artboard)
+      continue
+    }
+    measured += 1
     let raw: unknown
     try {
       raw = await postTool(
@@ -1083,6 +1124,14 @@ async function logRefresh(line: string): Promise<void> {
   const path = refreshLogPath()
   await mkdir(dirname(path), { recursive: true })
   await appendFile(path, `${line}\n`)
+  try {
+    if ((await stat(path)).size <= LOG_BYTES_MAX) return
+    const kept = (await readFile(path)).subarray(-LOG_BYTES_MAX / 2)
+    const firstLine = kept.indexOf(0x0a) + 1
+    await commitFile(path, kept.subarray(firstLine))
+  } catch {
+    // The line is written. Trimming is retried on the next one.
+  }
 }
 
 async function readCurrentArtboardText(): Promise<string> {

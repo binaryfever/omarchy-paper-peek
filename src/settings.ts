@@ -435,9 +435,16 @@ function takeInt(
   return value
 }
 
+// Paper Desktop serves its MCP on this machine, so these are the only hosts
+// the setting takes. Any other host would send the helper's requests, in
+// plain HTTP, to another machine. See decision 038.
+const LOCAL_HOSTS: ReadonlySet<string> = new Set(["127.0.0.1", "localhost", "[::1]"])
+
 function validAddress(value: string): boolean {
   const match = ADDRESS_TEXT.exec(value)
   if (match === null) return false
+  const host = match[1]
+  if (host === undefined || !LOCAL_HOSTS.has(host.toLowerCase())) return false
   const port = Number(match[2])
   return port >= 1 && port <= 65535
 }
