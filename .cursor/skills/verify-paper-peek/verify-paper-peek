@@ -1,15 +1,25 @@
 #!/usr/bin/env bash
-# Read-only check and screenshot drive for the Paper Peek bar label.
-# Does not start, restart, enable, disable, or remove the shell or the plugin.
+# Read-only check of the live shell, a screenshot of the bar icon, and an
+# open/close of the drawer overlay. Does not start, restart, enable, disable,
+# or remove the shell or the plugin, and does not edit settings or keybinds.
 set -euo pipefail
 
 plugin_id="binaryfever.paper-peek"
-expected_label="Paper Peek"
-expected_section="left"
+layer_ns="binaryfever-paper-peek"
 plugin_dir="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/${plugin_id}"
 evidence_root="${XDG_STATE_HOME:-$HOME/.local/state}/paper-peek/verify-evidence"
 scratch_root="/tmp/paper-peek-verify"
 marker_name="owned-by-verify-paper-peek"
+# The bar paints a private-use artboard glyph, not the words "Paper Peek".
+# Two logical pixels covers the antialiasing at the slot edge without taking
+# in the next status icon. The old 24px pad existed for a text label.
+crop_pad=2
+
+scratch_path=""
+evidence=""
+feature=""
+entry=""
+we_opened=no
 
 die() {
   echo "verify-paper-peek: $*" >&2
@@ -19,7 +29,8 @@ die() {
 usage() {
   cat <<'EOF'
 usage: verify-paper-peek doctor
-       verify-paper-peek drive bar-label
+       verify-paper-peek drive bar-icon
+       verify-paper-peek drive drawer
        verify-paper-peek cleanup
 EOF
   exit 2
@@ -29,15 +40,41 @@ require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "missing command: $1"
 }
 
+runtime_dir() {
+  printf '%s\n' "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+}
+
 shell_socket() {
-  local socks=()
+  local socks=() runtime
+  runtime=$(runtime_dir)
   shopt -s nullglob
-  socks=(/run/user/"$(id -u)"/omarchy-shell-*.sock)
+  socks=("$runtime"/omarchy-shell-*.sock)
   shopt -u nullglob
   if ((${#socks[@]} != 1)); then
     die "expected exactly one omarchy-shell socket, found ${#socks[@]}. Refusing to pick a shared or unknown shell."
   fi
   printf '%s\n' "${socks[0]}"
+}
+
+settings_file() {
+  if [[ -n ${PAPER_PEEK_SETTINGS:-} ]]; then
+    printf '%s\n' "$PAPER_PEEK_SETTINGS"
+    return
+  fi
+  printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/paper-peek/settings.json"
+}
+
+# Same fallback as src/settings.ts: a missing file, bad json, or any value
+# other than drawer or dock means the next open is a drawer.
+peek_default_mode() {
+  local file mode
+  file=$(settings_file)
+  if [[ ! -f $file ]]; then
+    printf '%s\n' drawer
+    return
+  fi
+  mode=$(jq -r 'if type == "object" and (.defaultMode == "dock" or .defaultMode == "drawer") then .defaultMode else "drawer" end' "$file" 2>/dev/null) || mode="drawer"
+  printf '%s\n' "$mode"
 }
 
 doctor() {
@@ -49,8 +86,9 @@ doctor() {
   require_cmd tesseract
 
   [[ -n ${WAYLAND_DISPLAY:-} ]] || die "WAYLAND_DISPLAY is unset. Refusing to guess a session."
-  local runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-  local display_path="$WAYLAND_DISPLAY"
+  local runtime display_path
+  runtime=$(runtime_dir)
+  display_path="$WAYLAND_DISPLAY"
   [[ $display_path == /* ]] || display_path="$runtime/$display_path"
   [[ -S $display_path ]] || die "Wayland socket is missing: $display_path"
 
@@ -93,12 +131,13 @@ doctor() {
   monitor_name=$(jq -r '.[0].name' <<<"$monitors")
   scale=$(jq -r '.[0].scale' <<<"$monitors")
 
-  local geometry widget
+  local geometry widget section
   geometry=$(omarchy-shell shell debugBarGeometry)
   widget=$(jq -c --arg id "$plugin_id" '.[] | select(.id == $id)' <<<"$geometry")
-  [[ -n $widget ]] || die "bar geometry has no $plugin_id slot. Do not move or enable the widget from verification."
-  [[ $(jq -r '.section' <<<"$widget") == "$expected_section" ]] || die "widget section is $(jq -r '.section' <<<"$widget"), expected $expected_section"
-  [[ $(jq -r '.visible' <<<"$widget") == true ]] || die "widget is not visible"
+  [[ -n $widget ]] || die "bar geometry has no $plugin_id slot. Leave the widget where the bar has it."
+  section=$(jq -r '.section // ""' <<<"$widget")
+  [[ -n $section && $section != null ]] || die "widget section is empty"
+  [[ $(jq -r '.visible' <<<"$widget") == true ]] || die "widget is not visible. Leave it where the bar has it."
   [[ $(jq -r '.width' <<<"$widget") -gt 0 && $(jq -r '.height' <<<"$widget") -gt 0 ]] || die "widget size is empty"
 
   local gx gy gw gh
@@ -114,8 +153,9 @@ doctor() {
   echo "manifest_version: $manifest_version"
   echo "enabled: true"
   echo "active: $(jq -r '.active' <<<"$entry")"
-  echo "section: $expected_section"
+  echo "section: $section"
   echo "visible: true"
+  echo "mark: icon"
   echo "geometry: ${gx},${gy} ${gw}x${gh}"
   echo "verdict: worth-driving"
 }
@@ -124,95 +164,213 @@ tiled_clients() {
   jq -S '[.[] | select(.floating != true) | {address, class, at, size}] | sort_by(.address)'
 }
 
-# The EXIT trap runs after drive_bar_label returns, so this path cannot be a local.
-scratch_path=""
+paper_windows() {
+  local out
+  out=$(hyprctl clients -j) || return 1
+  jq -r '[.[] | select(.class == "org.quickshell" and .title == "Paper Peek")] | length' <<<"$out"
+}
+
+# mapped, absent, or error. An unreadable layer list is not treated as absent,
+# or a failed hyprctl would look like a drawer that had already closed.
+layer_state() {
+  local out count
+  if ! out=$(hyprctl layers -j 2>"$evidence/layers.err"); then
+    printf '%s\n' error
+    return
+  fi
+  if [[ ! -s $evidence/layers.err ]]; then
+    rm -f "$evidence/layers.err"
+  fi
+  printf '%s\n' "$out" >"$evidence/layers.json"
+  if ! count=$(jq -r --arg ns "$layer_ns" '[.. | objects | select(.namespace? == $ns)] | length' <<<"$out" 2>/dev/null); then
+    printf '%s\n' error
+    return
+  fi
+  if [[ $count =~ ^[0-9]+$ ]] && ((count > 0)); then
+    printf '%s\n' mapped
+  else
+    printf '%s\n' absent
+  fi
+}
+
+wait_layer() {
+  local want=$1
+  local i state
+  for ((i = 0; i < 20; i++)); do
+    state=$(layer_state)
+    if [[ $state == "$want" ]]; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 1
+}
 
 cleanup_scratch() {
   if [[ -n $scratch_path ]]; then
     rm -rf "$scratch_path"
+    scratch_path=""
   fi
 }
 
-drive_bar_label() {
-  local run_id scratch evidence
+close_if_opened() {
+  if [[ $we_opened != yes || -z $evidence ]]; then
+    return 0
+  fi
+  we_opened=no
+  omarchy-shell "$plugin_id" close >"$evidence/ipc-close.txt" 2>"$evidence/ipc-close.err" || true
+  if [[ -f $evidence/ipc-close.err && ! -s $evidence/ipc-close.err ]]; then
+    rm -f "$evidence/ipc-close.err"
+  fi
+}
+
+on_exit() {
+  local status=$?
+  close_if_opened
+  cleanup_scratch
+  exit "$status"
+}
+
+begin_evidence() {
+  feature=$1
+  entry=$2
+  local run_id
   run_id=$(date -u +%Y%m%dT%H%M%SZ)-$$
   scratch_path="$scratch_root/$run_id"
-  scratch="$scratch_path"
   evidence="$evidence_root/$run_id"
-  mkdir -p "$scratch" "$evidence"
-  printf '%s\n' "$run_id" >"$scratch/$marker_name"
-  trap cleanup_scratch EXIT
+  mkdir -p "$scratch_path" "$evidence"
+  printf '%s\n' "$run_id" >"$scratch_path/$marker_name"
+  trap on_exit EXIT
+}
 
-  # die() exits the process. A subshell lets a refusal still write result.txt.
-  if ! (doctor) >"$evidence/doctor.txt" 2>"$evidence/doctor.err"; then
-    echo "result: fail" >"$evidence/result.txt"
-    echo "feature: bar-label" >>"$evidence/result.txt"
-    echo "entry: top-bar-left" >>"$evidence/result.txt"
-    echo "reason: doctor refused to drive" >>"$evidence/result.txt"
+fail_drive() {
+  {
+    echo "feature: $feature"
+    echo "entry: $entry"
+    echo "result: fail"
+    echo "reason: $*"
+  } >"$evidence/result.txt"
+  echo "evidence: $evidence"
+  echo "result: fail"
+  echo "verify-paper-peek: $*" >&2
+  exit 1
+}
+
+require_doctor() {
+  # doctor dies on refusal. Clear the exit trap in the subshell so a refusal
+  # does not tear down this run's scratch before the failure is recorded.
+  if ! (trap - EXIT; doctor) >"$evidence/doctor.txt" 2>"$evidence/doctor.err"; then
+    {
+      echo "feature: $feature"
+      echo "entry: $entry"
+      echo "result: fail"
+      echo "reason: doctor refused to drive"
+    } >"$evidence/result.txt"
     echo "evidence: $evidence"
     echo "result: fail"
     cat "$evidence/doctor.err" >&2 || true
     exit 1
   fi
-  # doctor prints the verdict to the evidence file. A leftover stderr file is empty on success.
   if [[ ! -s $evidence/doctor.err ]]; then
     rm -f "$evidence/doctor.err"
   fi
+  omarchy plugin list --json | jq -c --arg id "$plugin_id" '.[] | select(.id == $id)' >"$evidence/plugin.json"
+}
 
-  hyprctl clients -j | tiled_clients >"$evidence/clients-before.json"
-  local geometry widget
+record_clients() {
+  local dest=$1
+  hyprctl clients -j | tiled_clients >"$dest"
+}
+
+clients_unchanged() {
+  local before=$1 after=$2
+  if diff -u "$before" "$after" >"$evidence/clients.diff"; then
+    echo "unchanged" >"$evidence/clients-stable.txt"
+    rm -f "$evidence/clients.diff"
+    return 0
+  fi
+  echo "moved" >"$evidence/clients-stable.txt"
+  return 1
+}
+
+png_ok() {
+  local file=$1 size magic
+  [[ -f $file ]] || return 1
+  size=$(wc -c <"$file")
+  [[ $size -gt 32 ]] || return 1
+  magic=$(od -An -tx1 -N8 "$file" | tr -d ' \n')
+  [[ $magic == 89504e470d0a1a0a ]]
+}
+
+capture_crop() {
+  local crop=$1 dest=$2
+  if command -v timeout >/dev/null 2>&1; then
+    timeout --foreground 20 grim -g "$crop" "$dest"
+  else
+    grim -g "$crop" "$dest"
+  fi
+}
+
+drive_bar_icon() {
+  begin_evidence bar-icon top-bar
+  require_doctor
+
+  record_clients "$evidence/clients-before.json"
+  local geometry widget section x y w h cx cy cw ch crop
   geometry=$(omarchy-shell shell debugBarGeometry)
   printf '%s\n' "$geometry" >"$evidence/geometry.json"
   widget=$(jq -c --arg id "$plugin_id" '.[] | select(.id == $id)' "$evidence/geometry.json")
   printf '%s\n' "$widget" >"$evidence/widget.json"
-  omarchy plugin list --json | jq -c --arg id "$plugin_id" '.[] | select(.id == $id)' >"$evidence/plugin.json"
-
-  local x y w h cx cw ch
+  section=$(jq -r '.section' "$evidence/widget.json")
   read -r x y w h <<<"$(jq -r '"\(.x) \(.y) \(.width) \(.height)"' "$evidence/widget.json")"
-  # The label's left margin sits inside the slot, and the last glyph can paint
-  # past the slot width. Pad in logical pixels. grim takes these coordinates
-  # and writes a PNG in physical pixels.
-  local left_pad=8 right_pad=24 bottom_pad=8
-  if ((x >= left_pad)); then
-    cx=$((x - left_pad))
+
+  if ((x >= crop_pad)); then
+    cx=$((x - crop_pad))
   else
     cx=0
   fi
-  cw=$((x + w + right_pad - cx))
-  ch=$((h + bottom_pad))
-  local crop="${cx},${y} ${cw}x${ch}"
+  if ((y >= crop_pad)); then
+    cy=$((y - crop_pad))
+  else
+    cy=0
+  fi
+  cw=$((x + w + crop_pad - cx))
+  ch=$((y + h + crop_pad - cy))
+  crop="${cx},${cy} ${cw}x${ch}"
   printf '%s\n' "$crop" >"$evidence/crop.txt"
 
-  grim -g "$crop" "$scratch/bar-label.png"
-  cp -a "$scratch/bar-label.png" "$evidence/bar-label.png"
-  tesseract "$evidence/bar-label.png" stdout --psm 7 >"$evidence/bar-label.ocr.txt" 2>"$evidence/tesseract.err" || true
-  if [[ ! -s $evidence/tesseract.err ]]; then
-    rm -f "$evidence/tesseract.err"
-  fi
-
-  hyprctl clients -j | tiled_clients >"$evidence/clients-after.json"
-  if diff -u "$evidence/clients-before.json" "$evidence/clients-after.json" >"$evidence/clients.diff"; then
-    echo "unchanged" >"$evidence/clients-stable.txt"
-    rm -f "$evidence/clients.diff"
+  local grim_code=0
+  capture_crop "$crop" "$scratch_path/bar-icon.png" || grim_code=$?
+  if ((grim_code == 0)) && [[ -f $scratch_path/bar-icon.png ]]; then
+    cp -a "$scratch_path/bar-icon.png" "$evidence/bar-icon.png"
+    tesseract "$evidence/bar-icon.png" stdout --psm 7 >"$evidence/bar-icon.ocr.txt" 2>"$evidence/tesseract.err" || true
+    if [[ ! -s $evidence/tesseract.err ]]; then
+      rm -f "$evidence/tesseract.err"
+    fi
+  elif ((grim_code == 124)); then
+    record_clients "$evidence/clients-after.json" || true
+    fail_drive "grim did not return within 20s. The session may be locked. Leave the shell running."
   else
-    echo "moved" >"$evidence/clients-stable.txt"
+    record_clients "$evidence/clients-after.json" || true
+    fail_drive "grim failed ($grim_code)"
   fi
 
-  local ocr_ok=no stable_ok=no
-  if grep -F -q "$expected_label" "$evidence/bar-label.ocr.txt"; then
-    ocr_ok=yes
+  record_clients "$evidence/clients-after.json"
+  local stable="moved" png_state="invalid"
+  if clients_unchanged "$evidence/clients-before.json" "$evidence/clients-after.json"; then
+    stable="unchanged"
   fi
-  if [[ $(cat "$evidence/clients-stable.txt") == unchanged ]]; then
-    stable_ok=yes
+  if png_ok "$evidence/bar-icon.png"; then
+    png_state="valid"
   fi
 
   {
-    echo "feature: bar-label"
-    echo "entry: top-bar-left"
-    echo "label: $expected_label"
-    echo "ocr_contains_label: $ocr_ok"
-    echo "tiled_clients: $stable_ok"
-    if [[ $ocr_ok == yes && $stable_ok == yes ]]; then
+    echo "feature: bar-icon"
+    echo "entry: top-bar"
+    echo "section: $section"
+    echo "png: $png_state"
+    echo "tiled_clients: $stable"
+    if [[ $png_state == valid && $stable == unchanged ]]; then
       echo "result: pass"
     else
       echo "result: fail"
@@ -221,7 +379,117 @@ drive_bar_label() {
 
   echo "evidence: $evidence"
   cat "$evidence/result.txt"
-  [[ $ocr_ok == yes && $stable_ok == yes ]]
+  [[ $png_state == valid && $stable == unchanged ]]
+}
+
+drive_drawer() {
+  begin_evidence drawer overlay
+  require_doctor
+
+  local manifest="$plugin_dir/manifest.json"
+  jq -e '(.kinds // []) | index("overlay") != null' "$manifest" >/dev/null \
+    || fail_drive "manifest has no overlay kind, so there is no drawer to drive"
+
+  record_clients "$evidence/clients-before.json"
+  local windows mode
+  windows=$(paper_windows) || fail_drive "hyprctl clients failed"
+  if [[ $windows != 0 ]]; then
+    fail_drive "a Paper Peek window is open. drive drawer does not undock it."
+  fi
+
+  mode=$(peek_default_mode)
+  printf '%s\n' "$mode" >"$evidence/default-mode.txt"
+
+  local layers
+  layers=$(layer_state)
+  [[ $layers != error ]] || fail_drive "hyprctl layers failed"
+  if [[ $layers == mapped ]]; then
+    cp -a "$evidence/layers.json" "$evidence/layers-open.json"
+    record_clients "$evidence/clients-after.json"
+    local stable="moved"
+    if clients_unchanged "$evidence/clients-before.json" "$evidence/clients-after.json"; then
+      stable="unchanged"
+    fi
+    {
+      echo "feature: drawer"
+      echo "entry: overlay"
+      echo "layer: $layer_ns"
+      echo "opened_by_drive: no"
+      echo "restored: left-open"
+      echo "tiled_clients: $stable"
+      if [[ $stable == unchanged ]]; then
+        echo "result: pass"
+      else
+        echo "result: fail"
+      fi
+    } >"$evidence/result.txt"
+    echo "evidence: $evidence"
+    cat "$evidence/result.txt"
+    [[ $stable == unchanged ]]
+    return
+  fi
+
+  if [[ $mode == dock ]]; then
+    fail_drive "defaultMode is dock, so open would tile a window. drive drawer does not dock."
+  fi
+
+  we_opened=yes
+  if ! omarchy-shell "$plugin_id" open >"$evidence/ipc-open.txt" 2>"$evidence/ipc-open.err"; then
+    fail_drive "open failed"
+  fi
+  if [[ -f $evidence/ipc-open.err && ! -s $evidence/ipc-open.err ]]; then
+    rm -f "$evidence/ipc-open.err"
+  fi
+  local opened
+  opened=$(tr -d '[:space:]' <"$evidence/ipc-open.txt")
+  [[ $opened == open ]] || fail_drive "open returned '$opened'"
+
+  windows=$(paper_windows) || fail_drive "hyprctl clients failed after open"
+  if [[ $windows != 0 ]]; then
+    omarchy-shell "$plugin_id" undock >"$evidence/ipc-undock.txt" 2>"$evidence/ipc-undock.err" || true
+    we_opened=no
+    fail_drive "open tiled a Paper Peek window. undock was sent so the drive would not leave it there."
+  fi
+
+  if ! wait_layer mapped; then
+    fail_drive "layer $layer_ns was not mapped after open"
+  fi
+  cp -a "$evidence/layers.json" "$evidence/layers-open.json"
+
+  record_clients "$evidence/clients-open.json"
+  if ! clients_unchanged "$evidence/clients-before.json" "$evidence/clients-open.json"; then
+    fail_drive "tiled clients moved while the drawer was open"
+  fi
+
+  close_if_opened
+  local closed
+  closed=$(tr -d '[:space:]' <"$evidence/ipc-close.txt")
+  [[ $closed == ok ]] || fail_drive "close returned '$closed'"
+  if ! wait_layer absent; then
+    fail_drive "layer $layer_ns was still mapped after close"
+  fi
+
+  record_clients "$evidence/clients-after.json"
+  local stable="moved"
+  if clients_unchanged "$evidence/clients-before.json" "$evidence/clients-after.json"; then
+    stable="unchanged"
+  fi
+  {
+    echo "feature: drawer"
+    echo "entry: overlay"
+    echo "layer: $layer_ns"
+    echo "opened_by_drive: yes"
+    echo "restored: yes"
+    echo "tiled_clients: $stable"
+    if [[ $stable == unchanged ]]; then
+      echo "result: pass"
+    else
+      echo "result: fail"
+    fi
+  } >"$evidence/result.txt"
+  echo "evidence: $evidence"
+  cat "$evidence/result.txt"
+  [[ $stable == unchanged ]]
 }
 
 cleanup() {
@@ -259,7 +527,11 @@ main() {
   drive)
     [[ $# -eq 2 ]] || usage
     case "$2" in
-    bar-label) drive_bar_label ;;
+    bar-icon) drive_bar_icon ;;
+    drawer) drive_drawer ;;
+    bar-label)
+      die "bar-label is retired. The bar paints an icon. Run: verify-paper-peek drive bar-icon"
+      ;;
     *) die "unknown feature: $2" ;;
     esac
     ;;
